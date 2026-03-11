@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Worst-Case Snappy Compression vs Gas</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>tailwind.config = { darkMode: 'class' }</script>
+</head>
+<body class="min-h-dvh bg-gray-950 text-gray-100">
+  <div class="mx-auto max-w-4xl px-4 py-16">
+
+    <header class="mb-12">
+      <p class="text-xs/5 font-medium tracking-widest text-gray-500 uppercase">Reference</p>
+      <h1 class="mt-2 text-2xl/8 font-bold tracking-tight text-white">Worst-Case Snappy Compressed Block Size</h1>
+      <p class="mt-2 text-sm/6 text-gray-500">
+        Maximum snappy-compressed calldata payload for a given gas budget.
+      </p>
+    </header>
+
+    <!-- Summary -->
+    <section class="mb-8 rounded-sm border border-gray-800 bg-gray-900/50 px-6 py-5">
+      <div class="flex flex-wrap items-baseline gap-x-6 gap-y-2">
+        <p class="text-sm/6 text-gray-400">
+          Worst-case mix:
+          <strong id="summaryMix" class="text-white">38% non-zero / 62% zero</strong>
+        </p>
+        <span class="text-gray-800">|</span>
+        <p class="text-sm/6 text-gray-400">
+          Snappy ratio:
+          <strong id="summaryRatio" class="text-white">80.3%</strong>
+          <span id="summaryNote" class="text-gray-600">(19.7% reduction)</span>
+        </p>
+      </div>
+      <p id="summaryExplain" class="mt-2 text-xs/5 text-gray-600">
+        With unequal costs, mixing cheap zero bytes with incompressible random bytes defeats snappy while maximizing payload size.
+      </p>
+    </section>
+
+    <!-- Controls -->
+    <section class="mb-6 flex flex-wrap items-center gap-x-8 gap-y-4">
+      <label for="eip7976" class="flex cursor-pointer items-center gap-2.5 select-none">
+        <input type="checkbox" id="eip7976" class="size-4 rounded-xs accent-emerald-500">
+        <span class="text-sm/6 font-medium text-gray-300">EIP-7976</span>
+        <span class="text-xs/5 text-gray-600">equal byte costs</span>
+      </label>
+
+      <div class="flex items-center gap-2.5">
+        <label for="byteCost" id="costLabel" class="text-sm/6 text-gray-400">Zero byte cost</label>
+        <input
+          type="number"
+          id="byteCost"
+          value="10"
+          min="1"
+          max="10000"
+          class="w-20 rounded-xs border border-gray-800 bg-gray-900 px-2.5 py-1 text-center font-mono text-sm/6 text-white focus:border-gray-600 focus:outline-hidden"
+        >
+        <span class="text-sm/6 text-gray-600">gas/byte</span>
+      </div>
+
+      <p id="derivedCost" class="text-sm/6 text-gray-500">
+        Non-zero: <span id="nonzeroCostDisplay" class="font-mono text-gray-300">40</span> gas/byte
+      </p>
+    </section>
+
+    <!-- Table -->
+    <div class="overflow-x-auto rounded-sm border border-gray-800">
+      <table class="w-full text-sm/6">
+        <thead>
+          <tr class="border-b border-gray-800 bg-gray-900/80 text-xs/5 uppercase tracking-wider text-gray-500">
+            <th class="px-5 py-3 text-left font-medium">Gas Limit</th>
+            <th class="px-5 py-3 text-right font-medium">Uncompressed</th>
+            <th id="thZero" class="px-5 py-3 text-right font-medium">Zero</th>
+            <th id="thNonzero" class="px-5 py-3 text-right font-medium">Non-Zero</th>
+            <th id="thCompressed" class="px-5 py-3 text-right font-medium">Compressed</th>
+          </tr>
+        </thead>
+        <tbody id="tableBody" class="font-mono"></tbody>
+      </table>
+    </div>
+
+    <footer class="mt-6 text-xs/5 text-gray-700">
+      Empirically determined using python-snappy 0.7.3 with randomly interleaved byte payloads.
+      With 4x cost ratio (EIP-7623): peak at ~38.4% non-zero, snappy ratio ~0.803.
+      With equal costs (EIP-7976): all random bytes, snappy ratio ~1.0.
+    </footer>
+  </div>
+
+  <script>
+    const NZ_FRAC = 0.384;
+    const Z_FRAC = 1 - NZ_FRAC;
+    const RATIO_4X = 0.803;
+
+    const GAS_LIMITS = [
+      30, 36, 40, 50, 60, 72, 80, 90, 100,
+      120, 150, 200, 250, 300, 400, 500,
+      600, 700, 800, 900, 1000,
+    ];
+
+    const $ = (id) => document.getElementById(id);
+    const eip7976 = $('eip7976');
+    const byteCost = $('byteCost');
+    const costLabel = $('costLabel');
+    const derivedCost = $('derivedCost');
+    const nzDisplay = $('nonzeroCostDisplay');
+    const tbody = $('tableBody');
+    const thZero = $('thZero');
+    const thNonzero = $('thNonzero');
+    const thCompressed = $('thCompressed');
+    const summaryMix = $('summaryMix');
+    const summaryRatio = $('summaryRatio');
+    const summaryNote = $('summaryNote');
+    const summaryExplain = $('summaryExplain');
+
+    function fmt(n) { return n.toLocaleString('en-US'); }
+
+    function mb(bytes) {
+      if (bytes >= 1_000_000) return (bytes / 1_000_000).toFixed(2) + ' MB';
+      return (bytes / 1_000).toFixed(0) + ' KB';
+    }
+
+    function render() {
+      const eq = eip7976.checked;
+      const cost = Math.max(1, parseInt(byteCost.value) || (eq ? 64 : 10));
+
+      // Summary
+      if (eq) {
+        summaryMix.textContent = '100% random non-zero';
+        summaryRatio.textContent = '100%';
+        summaryNote.textContent = '(no reduction)';
+        summaryExplain.textContent = 'Equal byte costs remove any incentive to use zero bytes. All random bytes are incompressible by snappy.';
+      } else {
+        summaryMix.textContent = '38% non-zero / 62% zero';
+        summaryRatio.textContent = '80.3%';
+        summaryNote.textContent = '(19.7% reduction)';
+        summaryExplain.textContent = 'Mixing cheap zero bytes with incompressible random bytes defeats snappy while maximizing total payload size.';
+      }
+
+      // Controls
+      costLabel.textContent = eq ? 'Byte cost' : 'Zero byte cost';
+      derivedCost.classList.toggle('hidden', eq);
+      if (!eq) nzDisplay.textContent = cost * 4;
+
+      // Column visibility
+      thZero.classList.toggle('hidden', eq);
+      thNonzero.classList.toggle('hidden', eq);
+      thCompressed.className = 'px-5 py-3 text-right font-medium ' + (eq ? 'text-emerald-500' : 'text-amber-500');
+
+      let html = '';
+      const accent = eq ? 'text-emerald-400' : 'text-amber-400';
+
+      for (const gasM of GAS_LIMITS) {
+        const gasLimit = gasM * 1_000_000;
+
+        if (eq) {
+          const total = Math.floor(gasLimit / cost);
+          html += `<tr class="border-b border-gray-800/40 hover:bg-gray-900/60">
+            <td class="px-5 py-2.5 text-gray-300">${gasM}M</td>
+            <td class="px-5 py-2.5 text-right text-gray-400">${mb(total)}</td>
+            <td class="px-5 py-2.5 text-right font-semibold ${accent}">${mb(total)}</td>
+          </tr>`;
+        } else {
+          const nzCost = cost * 4;
+          const cpb = NZ_FRAC * nzCost + Z_FRAC * cost;
+          const total = Math.floor(gasLimit / cpb);
+          const nzBytes = Math.floor(total * NZ_FRAC);
+          const zBytes = total - nzBytes;
+          const compressed = Math.round(total * RATIO_4X);
+
+          html += `<tr class="border-b border-gray-800/40 hover:bg-gray-900/60">
+            <td class="px-5 py-2.5 text-gray-300">${gasM}M</td>
+            <td class="px-5 py-2.5 text-right text-gray-400">${mb(total)}</td>
+            <td class="px-5 py-2.5 text-right text-gray-600">${mb(zBytes)}</td>
+            <td class="px-5 py-2.5 text-right text-gray-600">${mb(nzBytes)}</td>
+            <td class="px-5 py-2.5 text-right font-semibold ${accent}">${mb(compressed)}</td>
+          </tr>`;
+        }
+      }
+      tbody.innerHTML = html;
+    }
+
+    eip7976.addEventListener('change', function () {
+      byteCost.value = this.checked ? 64 : 10;
+      render();
+    });
+    byteCost.addEventListener('input', render);
+    render();
+  </script>
+</body>
+</html>
